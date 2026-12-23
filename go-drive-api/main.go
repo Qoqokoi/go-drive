@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"html/template"
 	"io"
 	"log"
 	"math"
@@ -37,6 +38,8 @@ type Vehicle struct {
 	Seats        int       `gorm:"not null" json:"seats"`
 	PricePerDay  int64     `gorm:"not null" json:"price_per_day"`
 	ImageURL     string    `json:"image_url"`
+	ImageData    []byte    `gorm:"type:bytea" json:"-"`
+	ImageMime    string    `gorm:"size:32" json:"-"`
 	Location     string    `gorm:"default:Ponorogo" json:"location"`
 	IsAvailable  bool      `gorm:"default:true" json:"is_available"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -57,12 +60,277 @@ type Booking struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+type ReceiptViewData struct {
+	InvoiceNo       string
+	IssuedAt        string
+	StatusLabel     string
+	StatusClass     string
+	Watermark       string
+	CustomerName    string
+	CustomerEmail   string
+	VehicleName     string
+	VehicleCategory string
+	Transmission    string
+	Seats           int
+	Location        string
+	StartDate       string
+	EndDate         string
+	Days            int64
+	VehicleRate     string
+	VehicleSubtotal string
+	WithDriver      bool
+	DriverRate      string
+	DriverSubtotal  string
+	TotalPrice      string
+}
+
 var (
 	db        *gorm.DB
 	jwtSecret string
+	wibZone   = time.FixedZone("WIB", 7*3600)
 )
 
-const driverFeePerDay int64 = 150000
+const (
+	driverFeePerDay int64 = 150000
+	maxImageBytes   int64 = 2 * 1024 * 1024
+)
+
+var receiptTmpl = template.Must(template.New("receipt").Parse(`<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nota-{{.InvoiceNo}}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      background: #f3f5f8;
+      color: #1f2937;
+      padding: 20px 12px 48px;
+      line-height: 1.5;
+    }
+    .actions {
+      max-width: 720px;
+      margin: 0 auto 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .hint { font-size: 12px; color: #6b7280; }
+    .btn-print {
+      background: #2563eb;
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .card {
+      position: relative;
+      max-width: 720px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 12px;
+      padding: 28px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
+      overflow: hidden;
+    }
+    .watermark {
+      position: absolute;
+      top: 46%;
+      left: 50%;
+      transform: translate(-50%, -50%) rotate(-18deg);
+      font-size: 56px;
+      font-weight: 800;
+      letter-spacing: 6px;
+      color: rgba(15, 23, 42, 0.05);
+      pointer-events: none;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      border-bottom: 2px solid #e5e7eb;
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }
+    .brand { font-size: 24px; font-weight: 800; color: #1e3a8a; letter-spacing: -0.5px; }
+    .brand-sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    .inv-meta { text-align: right; }
+    .inv-title { font-size: 14px; font-weight: 700; letter-spacing: 0.8px; color: #374151; }
+    .inv-no { font-size: 16px; font-weight: 700; color: #1e3a8a; margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      margin-top: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+    }
+    .badge-paid { background: #dcfce7; color: #166534; }
+    .badge-pending { background: #fef3c7; color: #92400e; }
+    .badge-verify { background: #dbeafe; color: #1e40af; }
+    .badge-rejected { background: #fee2e2; color: #991b1b; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 20px;
+      font-size: 13px;
+    }
+    .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: #6b7280; margin-bottom: 2px; }
+    .value { font-weight: 600; color: #111827; }
+    .sub { color: #4b5563; font-size: 12px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 13px;
+    }
+    th {
+      text-align: left;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #6b7280;
+      padding: 10px 8px;
+      border-top: 1px solid #e5e7eb;
+      border-bottom: 1px solid #e5e7eb;
+      background: #f9fafb;
+    }
+    td { padding: 12px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+    .num { text-align: right; white-space: nowrap; }
+    .totals {
+      margin-top: 16px;
+      margin-left: auto;
+      max-width: 300px;
+      font-size: 13px;
+    }
+    .tot-row { display: flex; justify-content: space-between; padding: 6px 0; }
+    .tot-grand {
+      border-top: 2px solid #111827;
+      margin-top: 6px;
+      padding-top: 10px;
+      font-size: 16px;
+      font-weight: 800;
+      color: #111827;
+    }
+    .footer {
+      margin-top: 28px;
+      padding-top: 14px;
+      border-top: 1px dashed #d1d5db;
+      font-size: 12px;
+      color: #6b7280;
+    }
+    @media (max-width: 520px) {
+      .card { padding: 18px; }
+      .header, .grid { display: block; }
+      .inv-meta { text-align: left; margin-top: 12px; }
+      .grid > div { margin-bottom: 10px; }
+    }
+    @media print {
+      body { background: #fff; padding: 0; }
+      .actions { display: none !important; }
+      .card { box-shadow: none; border-radius: 0; max-width: 100%; padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="actions">
+    <div class="hint">Di Chrome: tekan tombol lalu pilih <b>Save as PDF</b></div>
+    <button class="btn-print" onclick="window.print()">Cetak / Simpan PDF</button>
+  </div>
+  <div class="card">
+    <div class="watermark">{{.Watermark}}</div>
+    <div class="header">
+      <div>
+        <div class="brand">Go-Drive</div>
+        <div class="brand-sub">Reservasi &amp; Manajemen Sewa Kendaraan</div>
+      </div>
+      <div class="inv-meta">
+        <div class="inv-title">E-RECEIPT / INVOICE</div>
+        <div class="inv-no">{{.InvoiceNo}}</div>
+        <div class="badge {{.StatusClass}}">{{.StatusLabel}}</div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div>
+        <div class="label">Penyewa</div>
+        <div class="value">{{.CustomerName}}</div>
+        <div class="sub">{{.CustomerEmail}}</div>
+      </div>
+      <div>
+        <div class="label">Tanggal Terbit</div>
+        <div class="value">{{.IssuedAt}}</div>
+        <div class="sub">Lokasi unit: {{.Location}}</div>
+      </div>
+      <div>
+        <div class="label">Periode Sewa</div>
+        <div class="value">{{.StartDate}} s/d {{.EndDate}}</div>
+        <div class="sub">Durasi: {{.Days}} hari</div>
+      </div>
+      <div>
+        <div class="label">Layanan</div>
+        <div class="value">{{if .WithDriver}}Dengan Sopir{{else}}Lepas Kunci{{end}}</div>
+        <div class="sub">{{.VehicleCategory}} &bull; {{.Transmission}} &bull; {{.Seats}} Kursi</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Deskripsi</th>
+          <th class="num">Durasi</th>
+          <th class="num">Tarif / Hari</th>
+          <th class="num">Subtotal</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>
+            <div class="value">{{.VehicleName}}</div>
+            <div class="sub">Sewa unit {{.VehicleCategory}} ({{.Transmission}})</div>
+          </td>
+          <td class="num">{{.Days}} hari</td>
+          <td class="num">{{.VehicleRate}}</td>
+          <td class="num">{{.VehicleSubtotal}}</td>
+        </tr>
+        {{if .WithDriver}}
+        <tr>
+          <td>
+            <div class="value">Jasa Sopir</div>
+            <div class="sub">Biaya tambahan harian</div>
+          </td>
+          <td class="num">{{.Days}} hari</td>
+          <td class="num">{{.DriverRate}}</td>
+          <td class="num">{{.DriverSubtotal}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+
+    <div class="totals">
+      <div class="tot-row tot-grand">
+        <span>Total Tagihan</span>
+        <span>{{.TotalPrice}}</span>
+      </div>
+    </div>
+
+    <div class="footer">
+      Invoice ini dibuat otomatis oleh sistem Go-Drive dan sah sebagai bukti transaksi digital sesuai status yang tertera di atas.
+    </div>
+  </div>
+</body>
+</html>`))
 
 func main() {
 	dsn := os.Getenv("DATABASE_URL")
@@ -100,14 +368,18 @@ func main() {
 
 		api.GET("/vehicles", listVehiclesHandler)
 		api.GET("/vehicles/:id", getVehicleHandler)
+		api.GET("/vehicles/:id/image", getVehicleImageHandler)
 		api.POST("/vehicles", authMiddleware(), adminOnly(), createVehicleHandler)
 		api.PUT("/vehicles/:id", authMiddleware(), adminOnly(), updateVehicleHandler)
+		api.POST("/vehicles/:id/image", authMiddleware(), adminOnly(), uploadVehicleImageHandler)
 		api.DELETE("/vehicles/:id", authMiddleware(), adminOnly(), deleteVehicleHandler)
 
 		api.POST("/bookings", authMiddleware(), createBookingHandler)
 		api.GET("/bookings", authMiddleware(), listBookingsHandler)
 		api.POST("/bookings/:id/payment", authMiddleware(), uploadPaymentHandler)
 		api.PUT("/bookings/:id/verify", authMiddleware(), adminOnly(), verifyBookingHandler)
+		api.POST("/bookings/:id/receipt-link", authMiddleware(), createReceiptLinkHandler)
+		api.GET("/bookings/:id/receipt", renderReceiptHandler)
 	}
 
 	port := os.Getenv("PORT")
@@ -118,6 +390,46 @@ func main() {
 	if err := r.Run(":" + port); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func omitVehicleBinary(tx *gorm.DB) *gorm.DB {
+	return tx.Omit("image_data", "image_mime")
+}
+
+func baseURL(c *gin.Context) string {
+	scheme := "https"
+	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
+		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+	} else if c.Request.TLS == nil && strings.HasPrefix(c.Request.Host, "localhost") {
+		scheme = "http"
+	}
+	host := c.GetHeader("X-Forwarded-Host")
+	if host == "" {
+		host = c.Request.Host
+	}
+	host = strings.TrimSpace(strings.Split(host, ",")[0])
+	return scheme + "://" + host
+}
+
+func formatRupiah(amount int64) string {
+	neg := amount < 0
+	if neg {
+		amount = -amount
+	}
+	s := strconv.FormatInt(amount, 10)
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	b.WriteString("Rp ")
+	n := len(s)
+	for i := 0; i < n; i++ {
+		if i > 0 && (n-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func corsMiddleware() gin.HandlerFunc {
@@ -133,6 +445,23 @@ func corsMiddleware() gin.HandlerFunc {
 	}
 }
 
+func parseJWT(tokenStr string) (jwt.MapClaims, error) {
+	token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method")
+		}
+		return []byte(jwtSecret), nil
+	})
+	if err != nil || !token.Valid {
+		return nil, fmt.Errorf("invalid token")
+	}
+	claims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil, fmt.Errorf("invalid claims")
+	}
+	return claims, nil
+}
+
 func authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		header := c.GetHeader("Authorization")
@@ -140,24 +469,23 @@ func authMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Token tidak ditemukan"})
 			return
 		}
-		tokenStr := strings.TrimPrefix(header, "Bearer ")
-		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, fmt.Errorf("unexpected signing method")
-			}
-			return []byte(jwtSecret), nil
-		})
-		if err != nil || !token.Valid {
+		claims, err := parseJWT(strings.TrimPrefix(header, "Bearer "))
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Token tidak valid atau kedaluwarsa"})
 			return
 		}
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
+		if purpose, exists := claims["purpose"]; exists && purpose != "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Token tidak valid untuk endpoint ini"})
+			return
+		}
+		uidFloat, ok1 := claims["user_id"].(float64)
+		role, ok2 := claims["role"].(string)
+		if !ok1 || !ok2 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Klaim token tidak valid"})
 			return
 		}
-		c.Set("user_id", uint(claims["user_id"].(float64)))
-		c.Set("role", claims["role"].(string))
+		c.Set("user_id", uint(uidFloat))
+		c.Set("role", role)
 		c.Next()
 	}
 }
@@ -266,7 +594,7 @@ func listVehiclesHandler(c *gin.Context) {
 
 	var vehicles []Vehicle
 	offset := (page - 1) * limit
-	if err := query.Order("id desc").Limit(limit).Offset(offset).Find(&vehicles).Error; err != nil {
+	if err := query.Omit("image_data", "image_mime").Order("id desc").Limit(limit).Offset(offset).Find(&vehicles).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal mengambil data kendaraan"})
 		return
 	}
@@ -283,11 +611,26 @@ func listVehiclesHandler(c *gin.Context) {
 
 func getVehicleHandler(c *gin.Context) {
 	var vehicle Vehicle
-	if err := db.First(&vehicle, c.Param("id")).Error; err != nil {
+	if err := db.Omit("image_data", "image_mime").First(&vehicle, c.Param("id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Kendaraan tidak ditemukan"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": vehicle})
+}
+
+func getVehicleImageHandler(c *gin.Context) {
+	var vehicle Vehicle
+	if err := db.Select("image_data", "image_mime").First(&vehicle, c.Param("id")).Error; err != nil || len(vehicle.ImageData) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Gambar kendaraan tidak ditemukan"})
+		return
+	}
+	mime := vehicle.ImageMime
+	if mime == "" {
+		mime = http.DetectContentType(vehicle.ImageData)
+	}
+	c.Header("Cache-Control", "public, max-age=86400")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, mime, vehicle.ImageData)
 }
 
 func createVehicleHandler(c *gin.Context) {
@@ -326,7 +669,7 @@ func createVehicleHandler(c *gin.Context) {
 
 func updateVehicleHandler(c *gin.Context) {
 	var vehicle Vehicle
-	if err := db.First(&vehicle, c.Param("id")).Error; err != nil {
+	if err := db.Omit("image_data", "image_mime").First(&vehicle, c.Param("id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Kendaraan tidak ditemukan"})
 		return
 	}
@@ -344,32 +687,110 @@ func updateVehicleHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	updates := map[string]interface{}{}
 	if req.Name != "" {
-		vehicle.Name = req.Name
+		updates["name"] = req.Name
 	}
 	if req.Category != "" {
-		vehicle.Category = req.Category
+		updates["category"] = req.Category
 	}
 	if req.Transmission != "" {
-		vehicle.Transmission = req.Transmission
+		updates["transmission"] = req.Transmission
 	}
 	if req.Seats > 0 {
-		vehicle.Seats = req.Seats
+		updates["seats"] = req.Seats
 	}
 	if req.PricePerDay > 0 {
-		vehicle.PricePerDay = req.PricePerDay
+		updates["price_per_day"] = req.PricePerDay
 	}
 	if req.ImageURL != "" {
-		vehicle.ImageURL = req.ImageURL
+		updates["image_url"] = req.ImageURL
+		selfPrefix := fmt.Sprintf("/api/vehicles/%d/image", vehicle.ID)
+		if !strings.Contains(req.ImageURL, selfPrefix) {
+			updates["image_data"] = nil
+			updates["image_mime"] = ""
+		}
 	}
 	if req.Location != "" {
-		vehicle.Location = req.Location
+		updates["location"] = req.Location
 	}
 	if req.IsAvailable != nil {
-		vehicle.IsAvailable = *req.IsAvailable
+		updates["is_available"] = *req.IsAvailable
 	}
-	db.Save(&vehicle)
+	if len(updates) > 0 {
+		if err := db.Model(&Vehicle{}).Where("id = ?", vehicle.ID).Updates(updates).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memperbarui kendaraan"})
+			return
+		}
+	}
+	db.Omit("image_data", "image_mime").First(&vehicle, vehicle.ID)
 	c.JSON(http.StatusOK, gin.H{"message": "Kendaraan diperbarui", "data": vehicle})
+}
+
+func uploadVehicleImageHandler(c *gin.Context) {
+	var vehicle Vehicle
+	if err := db.Select("id").First(&vehicle, c.Param("id")).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Kendaraan tidak ditemukan"})
+		return
+	}
+
+	fileHeader, err := c.FormFile("image")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "File gambar (field 'image') wajib diunggah"})
+		return
+	}
+	if fileHeader.Size > maxImageBytes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran gambar maksimal 2 MB"})
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Format gambar harus .jpg, .png, atau .webp"})
+		return
+	}
+
+	file, err := fileHeader.Open()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membaca file"})
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxImageBytes+1))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memproses file"})
+		return
+	}
+	if int64(len(data)) > maxImageBytes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran gambar maksimal 2 MB"})
+		return
+	}
+
+	detectedMime := http.DetectContentType(data)
+	switch detectedMime {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Isi file bukan gambar JPEG/PNG/WebP yang valid"})
+		return
+	}
+
+	imgURL := fmt.Sprintf("%s/api/vehicles/%d/image?v=%d", baseURL(c), vehicle.ID, time.Now().Unix())
+	if err := db.Model(&Vehicle{}).Where("id = ?", vehicle.ID).Updates(map[string]interface{}{
+		"image_data": data,
+		"image_mime": detectedMime,
+		"image_url":  imgURL,
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal menyimpan gambar ke database"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":   "Foto kendaraan berhasil diunggah",
+		"image_url": imgURL,
+	})
 }
 
 func deleteVehicleHandler(c *gin.Context) {
@@ -399,7 +820,7 @@ func createBookingHandler(c *gin.Context) {
 	}
 
 	var vehicle Vehicle
-	if err := db.First(&vehicle, req.VehicleID).Error; err != nil {
+	if err := db.Omit("image_data", "image_mime").First(&vehicle, req.VehicleID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Kendaraan tidak ditemukan"})
 		return
 	}
@@ -430,13 +851,13 @@ func createBookingHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membuat reservasi"})
 		return
 	}
-	db.Preload("Vehicle").Preload("User").First(&booking, booking.ID)
+	db.Preload("Vehicle", omitVehicleBinary).Preload("User").First(&booking, booking.ID)
 	c.JSON(http.StatusCreated, gin.H{"message": "Reservasi berhasil dibuat", "data": booking})
 }
 
 func listBookingsHandler(c *gin.Context) {
 	var bookings []Booking
-	query := db.Preload("Vehicle").Preload("User").Order("id desc")
+	query := db.Preload("Vehicle", omitVehicleBinary).Preload("User").Order("id desc")
 	if c.GetString("role") != "admin" {
 		query = query.Where("user_id = ?", c.GetUint("user_id"))
 	}
@@ -463,7 +884,7 @@ func uploadPaymentHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "File bukti pembayaran wajib diunggah"})
 		return
 	}
-	if fileHeader.Size > 2*1024*1024 {
+	if fileHeader.Size > maxImageBytes {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran file maksimal 2 MB"})
 		return
 	}
@@ -486,13 +907,17 @@ func uploadPaymentHandler(c *gin.Context) {
 	}
 	defer file.Close()
 
-	bytes, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.LimitReader(file, maxImageBytes+1))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memproses file"})
 		return
 	}
+	if int64(len(data)) > maxImageBytes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran file maksimal 2 MB"})
+		return
+	}
 
-	booking.PaymentProof = fmt.Sprintf("data:%s;base64,%s", mimeType, base64.StdEncoding.EncodeToString(bytes))
+	booking.PaymentProof = fmt.Sprintf("data:%s;base64,%s", mimeType, base64.StdEncoding.EncodeToString(data))
 	booking.Status = "MENUNGGU_VERIFIKASI"
 	db.Save(&booking)
 
@@ -501,7 +926,7 @@ func uploadPaymentHandler(c *gin.Context) {
 
 func verifyBookingHandler(c *gin.Context) {
 	var booking Booking
-	if err := db.Preload("Vehicle").First(&booking, c.Param("id")).Error; err != nil {
+	if err := db.Preload("Vehicle", omitVehicleBinary).First(&booking, c.Param("id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
 		return
 	}
@@ -525,6 +950,124 @@ func verifyBookingHandler(c *gin.Context) {
 	}
 	db.Save(&booking)
 	c.JSON(http.StatusOK, gin.H{"message": "Status transaksi diperbarui", "data": booking})
+}
+
+func createReceiptLinkHandler(c *gin.Context) {
+	var booking Booking
+	if err := db.Select("id", "user_id").First(&booking, c.Param("id")).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
+		return
+	}
+	if booking.UserID != c.GetUint("user_id") && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Tidak diizinkan mengakses nota pesanan ini"})
+		return
+	}
+	expiresAt := time.Now().Add(10 * time.Minute)
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"booking_id": booking.ID,
+		"user_id":    booking.UserID,
+		"purpose":    "receipt",
+		"exp":        expiresAt.Unix(),
+	})
+	signed, err := tok.SignedString([]byte(jwtSecret))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membuat tautan nota"})
+		return
+	}
+	url := fmt.Sprintf("%s/api/bookings/%d/receipt?token=%s", baseURL(c), booking.ID, signed)
+	c.JSON(http.StatusOK, gin.H{
+		"url":        url,
+		"expires_at": expiresAt.In(wibZone).Format(time.RFC3339),
+	})
+}
+
+func renderReceiptHandler(c *gin.Context) {
+	bookingID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.String(http.StatusBadRequest, "ID pesanan tidak valid")
+		return
+	}
+	tokenStr := c.Query("token")
+	if tokenStr == "" {
+		c.String(http.StatusUnauthorized, "Tautan nota tidak memiliki token akses")
+		return
+	}
+	claims, err := parseJWT(tokenStr)
+	if err != nil {
+		c.String(http.StatusUnauthorized, "Tautan nota tidak valid atau sudah kedaluwarsa. Buka ulang dari aplikasi Go-Drive.")
+		return
+	}
+	purpose, _ := claims["purpose"].(string)
+	claimBID, ok := claims["booking_id"].(float64)
+	if purpose != "receipt" || !ok || uint64(claimBID) != bookingID {
+		c.String(http.StatusForbidden, "Tautan nota tidak cocok dengan pesanan ini")
+		return
+	}
+
+	var booking Booking
+	if err := db.Preload("Vehicle", omitVehicleBinary).Preload("User").First(&booking, bookingID).Error; err != nil {
+		c.String(http.StatusNotFound, "Pesanan tidak ditemukan")
+		return
+	}
+
+	days := int64(booking.EndDate.Sub(booking.StartDate).Hours() / 24)
+	if days < 1 {
+		days = 1
+	}
+	var driverSubtotal int64
+	if booking.WithDriver {
+		driverSubtotal = days * driverFeePerDay
+	}
+	vehicleSubtotal := booking.TotalPrice - driverSubtotal
+	if vehicleSubtotal < 0 {
+		vehicleSubtotal = 0
+	}
+	vehicleRate := vehicleSubtotal / days
+
+	statusLabel, statusClass, watermark := "BELUM BAYAR", "badge-pending", "TAGIHAN"
+	switch booking.Status {
+	case "MENUNGGU_VERIFIKASI":
+		statusLabel, statusClass, watermark = "MENUNGGU VERIFIKASI", "badge-verify", "VERIFIKASI"
+	case "DISETUJUI":
+		statusLabel, statusClass, watermark = "LUNAS", "badge-paid", "LUNAS"
+	case "SELESAI":
+		statusLabel, statusClass, watermark = "SELESAI / LUNAS", "badge-paid", "LUNAS"
+	case "DITOLAK":
+		statusLabel, statusClass, watermark = "DITOLAK", "badge-rejected", "DITOLAK"
+	}
+
+	data := ReceiptViewData{
+		InvoiceNo:       fmt.Sprintf("GD-%04d", booking.ID),
+		IssuedAt:        booking.CreatedAt.In(wibZone).Format("02 Jan 2006, 15:04 WIB"),
+		StatusLabel:     statusLabel,
+		StatusClass:     statusClass,
+		Watermark:       watermark,
+		CustomerName:    booking.User.Name,
+		CustomerEmail:   booking.User.Email,
+		VehicleName:     booking.Vehicle.Name,
+		VehicleCategory: booking.Vehicle.Category,
+		Transmission:    booking.Vehicle.Transmission,
+		Seats:           booking.Vehicle.Seats,
+		Location:        booking.Vehicle.Location,
+		StartDate:       booking.StartDate.Format("02 Jan 2006"),
+		EndDate:         booking.EndDate.Format("02 Jan 2006"),
+		Days:            days,
+		VehicleRate:     formatRupiah(vehicleRate),
+		VehicleSubtotal: formatRupiah(vehicleSubtotal),
+		WithDriver:      booking.WithDriver,
+		DriverRate:      formatRupiah(driverFeePerDay),
+		DriverSubtotal:  formatRupiah(driverSubtotal),
+		TotalPrice:      formatRupiah(booking.TotalPrice),
+	}
+
+	var buf strings.Builder
+	if err := receiptTmpl.Execute(&buf, data); err != nil {
+		c.String(http.StatusInternalServerError, "Gagal merender nota")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(buf.String()))
 }
 
 func seedData() {
