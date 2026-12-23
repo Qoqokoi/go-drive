@@ -22,12 +22,17 @@ import (
 )
 
 type User struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	Name      string    `gorm:"not null" json:"name"`
-	Email     string    `gorm:"uniqueIndex;not null" json:"email"`
-	Password  string    `gorm:"not null" json:"-"`
-	Role      string    `gorm:"default:customer" json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                 uint      `gorm:"primaryKey" json:"id"`
+	Name               string    `gorm:"not null" json:"name"`
+	Email              string    `gorm:"uniqueIndex;not null" json:"email"`
+	Phone              string    `gorm:"size:32;default:''" json:"phone"`
+	Password           string    `gorm:"not null" json:"-"`
+	Role               string    `gorm:"default:customer" json:"role"`
+	VerificationStatus string    `gorm:"size:20;default:PENDING" json:"verification_status"`
+	HasIdentityPhoto   bool      `gorm:"default:false" json:"has_identity_photo"`
+	IdentityData       []byte    `gorm:"type:bytea" json:"-"`
+	IdentityMime       string    `gorm:"size:32" json:"-"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 type Vehicle struct {
@@ -68,6 +73,7 @@ type ReceiptViewData struct {
 	Watermark       string
 	CustomerName    string
 	CustomerEmail   string
+	CustomerPhone   string
 	VehicleName     string
 	VehicleCategory string
 	Transmission    string
@@ -266,7 +272,7 @@ var receiptTmpl = template.Must(template.New("receipt").Parse(`<!doctype html>
       <div>
         <div class="label">Penyewa</div>
         <div class="value">{{.CustomerName}}</div>
-        <div class="sub">{{.CustomerEmail}}</div>
+        <div class="sub">{{.CustomerEmail}}{{if .CustomerPhone}} &bull; {{.CustomerPhone}}{{end}}</div>
       </div>
       <div>
         <div class="label">Tanggal Terbit</div>
@@ -366,6 +372,10 @@ func main() {
 		api.POST("/auth/login", loginHandler)
 		api.GET("/auth/me", authMiddleware(), meHandler)
 
+		api.GET("/users", authMiddleware(), adminOnly(), listUsersHandler)
+		api.GET("/users/:id/identity", authMiddleware(), getUserIdentityHandler)
+		api.PUT("/users/:id/verify", authMiddleware(), adminOnly(), verifyUserHandler)
+
 		api.GET("/vehicles", listVehiclesHandler)
 		api.GET("/vehicles/:id", getVehicleHandler)
 		api.GET("/vehicles/:id/image", getVehicleImageHandler)
@@ -394,6 +404,75 @@ func main() {
 
 func omitVehicleBinary(tx *gorm.DB) *gorm.DB {
 	return tx.Omit("image_data", "image_mime")
+}
+
+func omitUserBinary(tx *gorm.DB) *gorm.DB {
+	return tx.Omit("identity_data", "identity_mime")
+}
+
+func sanitizePhone(raw string) string {
+	var b strings.Builder
+	trimmed := strings.TrimSpace(raw)
+	for i, ch := range trimmed {
+		if ch >= '0' && ch <= '9' {
+			b.WriteRune(ch)
+		} else if ch == '+' && i == 0 {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
+func isValidPhone(phone string) bool {
+	digits := strings.TrimPrefix(phone, "+")
+	if len(digits) < 9 || len(digits) > 15 {
+		return false
+	}
+	for _, ch := range digits {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func readValidatedImage(c *gin.Context, field string) ([]byte, string, bool, string) {
+	fileHeader, err := c.FormFile(field)
+	if err != nil {
+		if err == http.ErrMissingFile {
+			return nil, "", false, ""
+		}
+		return nil, "", false, "Gagal membaca file gambar"
+	}
+	if fileHeader.Size > maxImageBytes {
+		return nil, "", false, "Ukuran gambar maksimal 2 MB"
+	}
+	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".webp":
+	default:
+		return nil, "", false, "Format gambar harus .jpg, .png, atau .webp"
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, "", false, "Gagal membuka file gambar"
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxImageBytes+1))
+	if err != nil {
+		return nil, "", false, "Gagal memproses file gambar"
+	}
+	if int64(len(data)) > maxImageBytes {
+		return nil, "", false, "Ukuran gambar maksimal 2 MB"
+	}
+	mime := http.DetectContentType(data)
+	switch mime {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		return nil, "", false, "Isi file bukan gambar JPEG/PNG/WebP yang valid"
+	}
+	return data, mime, true, ""
 }
 
 func baseURL(c *gin.Context) string {
@@ -501,31 +580,88 @@ func adminOnly() gin.HandlerFunc {
 }
 
 func registerHandler(c *gin.Context) {
-	var req struct {
-		Name     string `json:"name" binding:"required,min=2"`
-		Email    string `json:"email" binding:"required,email"`
-		Password string `json:"password" binding:"required,min=6"`
+	var name, email, password, phone string
+	var identityData []byte
+	var identityMime string
+	var hasIdentity bool
+
+	if strings.HasPrefix(c.ContentType(), "multipart/form-data") {
+		name = strings.TrimSpace(c.PostForm("name"))
+		email = strings.ToLower(strings.TrimSpace(c.PostForm("email")))
+		password = c.PostForm("password")
+		phone = sanitizePhone(c.PostForm("phone"))
+
+		if len(name) < 2 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Nama lengkap minimal 2 karakter"})
+			return
+		}
+		if !strings.Contains(email, "@") || !strings.Contains(email, ".") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Format email tidak valid"})
+			return
+		}
+		if len(password) < 6 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Kata sandi minimal 6 karakter"})
+			return
+		}
+		if !isValidPhone(phone) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Nomor HP tidak valid (9-15 digit, mis. 081234567890)"})
+			return
+		}
+
+		data, mime, present, errMsg := readValidatedImage(c, "identity_photo")
+		if errMsg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+			return
+		}
+		identityData = data
+		identityMime = mime
+		hasIdentity = present
+	} else {
+		var req struct {
+			Name     string `json:"name" binding:"required,min=2"`
+			Email    string `json:"email" binding:"required,email"`
+			Password string `json:"password" binding:"required,min=6"`
+			Phone    string `json:"phone"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Input tidak valid: " + err.Error()})
+			return
+		}
+		name = strings.TrimSpace(req.Name)
+		email = strings.ToLower(strings.TrimSpace(req.Email))
+		password = req.Password
+		phone = sanitizePhone(req.Phone)
+		if phone != "" && !isValidPhone(phone) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Nomor HP tidak valid (9-15 digit)"})
+			return
+		}
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Input tidak valid: " + err.Error()})
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal mengenkripsi password"})
 		return
 	}
 	user := User{
-		Name:     strings.TrimSpace(req.Name),
-		Email:    strings.ToLower(strings.TrimSpace(req.Email)),
-		Password: string(hash),
-		Role:     "customer",
+		Name:               name,
+		Email:              email,
+		Phone:              phone,
+		Password:           string(hash),
+		Role:               "customer",
+		VerificationStatus: "PENDING",
+		HasIdentityPhoto:   hasIdentity,
+		IdentityData:       identityData,
+		IdentityMime:       identityMime,
 	}
 	if err := db.Create(&user).Error; err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": "Email sudah terdaftar"})
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"message": "Registrasi berhasil", "user": user})
+	user.IdentityData = nil
+	c.JSON(http.StatusCreated, gin.H{
+		"message": "Registrasi berhasil. Menunggu verifikasi admin untuk mulai menyewa.",
+		"user":    user,
+	})
 }
 
 func loginHandler(c *gin.Context) {
@@ -538,7 +674,7 @@ func loginHandler(c *gin.Context) {
 		return
 	}
 	var user User
-	if err := db.Where("email = ?", strings.ToLower(strings.TrimSpace(req.Email))).First(&user).Error; err != nil {
+	if err := db.Omit("identity_data", "identity_mime").Where("email = ?", strings.ToLower(strings.TrimSpace(req.Email))).First(&user).Error; err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Email atau kata sandi salah"})
 		return
 	}
@@ -561,11 +697,78 @@ func loginHandler(c *gin.Context) {
 
 func meHandler(c *gin.Context) {
 	var user User
-	if err := db.First(&user, c.GetUint("user_id")).Error; err != nil {
+	if err := db.Omit("identity_data", "identity_mime").First(&user, c.GetUint("user_id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Pengguna tidak ditemukan"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"user": user})
+}
+
+func listUsersHandler(c *gin.Context) {
+	var users []User
+	if err := db.Omit("identity_data", "identity_mime").
+		Where("role != ?", "admin").
+		Order("CASE WHEN verification_status = 'PENDING' THEN 0 ELSE 1 END, id desc").
+		Find(&users).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal mengambil daftar pengguna"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": users})
+}
+
+func getUserIdentityHandler(c *gin.Context) {
+	targetID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ID pengguna tidak valid"})
+		return
+	}
+	if uint(targetID) != c.GetUint("user_id") && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Tidak diizinkan mengakses foto identitas ini"})
+		return
+	}
+	var user User
+	if err := db.Select("identity_data", "identity_mime").First(&user, targetID).Error; err != nil || len(user.IdentityData) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Foto identitas tidak ditemukan"})
+		return
+	}
+	mime := user.IdentityMime
+	if mime == "" {
+		mime = http.DetectContentType(user.IdentityData)
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, mime, user.IdentityData)
+}
+
+func verifyUserHandler(c *gin.Context) {
+	var user User
+	if err := db.Omit("identity_data", "identity_mime").First(&user, c.Param("id")).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Pengguna tidak ditemukan"})
+		return
+	}
+	if user.Role == "admin" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Status verifikasi akun admin tidak dapat diubah"})
+		return
+	}
+	var req struct {
+		Status string `json:"status" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Status wajib diisi"})
+		return
+	}
+	switch req.Status {
+	case "APPROVED", "REJECTED", "PENDING":
+		if err := db.Model(&User{}).Where("id = ?", user.ID).Update("verification_status", req.Status).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memperbarui status verifikasi"})
+			return
+		}
+		user.VerificationStatus = req.Status
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Status harus APPROVED, REJECTED, atau PENDING"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Status verifikasi akun diperbarui", "data": user})
 }
 
 func listVehiclesHandler(c *gin.Context) {
@@ -734,46 +937,13 @@ func uploadVehicleImageHandler(c *gin.Context) {
 		return
 	}
 
-	fileHeader, err := c.FormFile("image")
-	if err != nil {
+	data, detectedMime, present, errMsg := readValidatedImage(c, "image")
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+		return
+	}
+	if !present {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "File gambar (field 'image') wajib diunggah"})
-		return
-	}
-	if fileHeader.Size > maxImageBytes {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran gambar maksimal 2 MB"})
-		return
-	}
-
-	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp":
-	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Format gambar harus .jpg, .png, atau .webp"})
-		return
-	}
-
-	file, err := fileHeader.Open()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membaca file"})
-		return
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, maxImageBytes+1))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memproses file"})
-		return
-	}
-	if int64(len(data)) > maxImageBytes {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Ukuran gambar maksimal 2 MB"})
-		return
-	}
-
-	detectedMime := http.DetectContentType(data)
-	switch detectedMime {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Isi file bukan gambar JPEG/PNG/WebP yang valid"})
 		return
 	}
 
@@ -802,6 +972,20 @@ func deleteVehicleHandler(c *gin.Context) {
 }
 
 func createBookingHandler(c *gin.Context) {
+	var currentUser User
+	if err := db.Select("id", "role", "verification_status").First(&currentUser, c.GetUint("user_id")).Error; err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Pengguna tidak ditemukan"})
+		return
+	}
+	if currentUser.Role != "admin" && currentUser.VerificationStatus != "APPROVED" {
+		msg := "Akun Anda masih menunggu verifikasi admin sebelum dapat melakukan reservasi."
+		if currentUser.VerificationStatus == "REJECTED" {
+			msg = "Verifikasi akun Anda ditolak admin. Silakan hubungi admin Go-Drive."
+		}
+		c.JSON(http.StatusForbidden, gin.H{"error": msg})
+		return
+	}
+
 	var req struct {
 		VehicleID  uint   `json:"vehicle_id" binding:"required"`
 		StartDate  string `json:"start_date" binding:"required"`
@@ -851,13 +1035,13 @@ func createBookingHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membuat reservasi"})
 		return
 	}
-	db.Preload("Vehicle", omitVehicleBinary).Preload("User").First(&booking, booking.ID)
+	db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).First(&booking, booking.ID)
 	c.JSON(http.StatusCreated, gin.H{"message": "Reservasi berhasil dibuat", "data": booking})
 }
 
 func listBookingsHandler(c *gin.Context) {
 	var bookings []Booking
-	query := db.Preload("Vehicle", omitVehicleBinary).Preload("User").Order("id desc")
+	query := db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).Order("id desc")
 	if c.GetString("role") != "admin" {
 		query = query.Where("user_id = ?", c.GetUint("user_id"))
 	}
@@ -926,7 +1110,7 @@ func uploadPaymentHandler(c *gin.Context) {
 
 func verifyBookingHandler(c *gin.Context) {
 	var booking Booking
-	if err := db.Preload("Vehicle", omitVehicleBinary).First(&booking, c.Param("id")).Error; err != nil {
+	if err := db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).First(&booking, c.Param("id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
 		return
 	}
@@ -1005,7 +1189,7 @@ func renderReceiptHandler(c *gin.Context) {
 	}
 
 	var booking Booking
-	if err := db.Preload("Vehicle", omitVehicleBinary).Preload("User").First(&booking, bookingID).Error; err != nil {
+	if err := db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).First(&booking, bookingID).Error; err != nil {
 		c.String(http.StatusNotFound, "Pesanan tidak ditemukan")
 		return
 	}
@@ -1044,6 +1228,7 @@ func renderReceiptHandler(c *gin.Context) {
 		Watermark:       watermark,
 		CustomerName:    booking.User.Name,
 		CustomerEmail:   booking.User.Email,
+		CustomerPhone:   booking.User.Phone,
 		VehicleName:     booking.Vehicle.Name,
 		VehicleCategory: booking.Vehicle.Category,
 		Transmission:    booking.Vehicle.Transmission,
@@ -1077,10 +1262,34 @@ func seedData() {
 		adminHash, _ := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost)
 		userHash, _ := bcrypt.GenerateFromPassword([]byte("user123"), bcrypt.DefaultCost)
 		db.Create(&[]User{
-			{Name: "Admin Go-Drive", Email: "admin@godrive.com", Password: string(adminHash), Role: "admin"},
-			{Name: "Dafi Customer", Email: "user@godrive.com", Password: string(userHash), Role: "customer"},
+			{
+				Name:               "Admin Go-Drive",
+				Email:              "admin@godrive.com",
+				Phone:              "081200000001",
+				Password:           string(adminHash),
+				Role:               "admin",
+				VerificationStatus: "APPROVED",
+			},
+			{
+				Name:               "Dafi Customer",
+				Email:              "user@godrive.com",
+				Phone:              "081234567890",
+				Password:           string(userHash),
+				Role:               "customer",
+				VerificationStatus: "APPROVED",
+			},
 		})
 	}
+
+	db.Model(&User{}).
+		Where("role = ? OR email IN ?", "admin", []string{"admin@godrive.com", "user@godrive.com"}).
+		Update("verification_status", "APPROVED")
+	db.Model(&User{}).
+		Where("email = ? AND (phone = '' OR phone IS NULL)", "user@godrive.com").
+		Update("phone", "081234567890")
+	db.Model(&User{}).
+		Where("verification_status = '' OR verification_status IS NULL").
+		Update("verification_status", "PENDING")
 
 	var vehicleCount int64
 	db.Model(&Vehicle{}).Count(&vehicleCount)
