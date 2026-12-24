@@ -382,6 +382,7 @@ func main() {
 		api.GET("/users/:id/identity", authMiddleware(), getUserIdentityHandler)
 		api.GET("/users/:id/avatar", authMiddleware(), getUserAvatarHandler)
 		api.PUT("/users/:id/verify", authMiddleware(), adminOnly(), verifyUserHandler)
+		api.DELETE("/users/:id", authMiddleware(), adminOnly(), deleteUserHandler)
 
 		api.GET("/vehicles", listVehiclesHandler)
 		api.GET("/vehicles/:id", getVehicleHandler)
@@ -394,6 +395,7 @@ func main() {
 		api.POST("/bookings", authMiddleware(), createBookingHandler)
 		api.GET("/bookings", authMiddleware(), listBookingsHandler)
 		api.POST("/bookings/:id/payment", authMiddleware(), uploadPaymentHandler)
+		api.PUT("/bookings/:id/cancel", authMiddleware(), cancelBookingHandler)
 		api.PUT("/bookings/:id/verify", authMiddleware(), adminOnly(), verifyBookingHandler)
 		api.POST("/bookings/:id/receipt-link", authMiddleware(), createReceiptLinkHandler)
 		api.GET("/bookings/:id/receipt", renderReceiptHandler)
@@ -912,6 +914,54 @@ func verifyUserHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Status verifikasi akun diperbarui", "data": user})
 }
 
+func deleteUserHandler(c *gin.Context) {
+	targetID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ID pengguna tidak valid"})
+		return
+	}
+	if uint(targetID) == c.GetUint("user_id") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Tidak dapat menghapus akun sendiri"})
+		return
+	}
+
+	var user User
+	if err := db.Select("id", "role", "name").First(&user, targetID).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Pengguna tidak ditemukan"})
+		return
+	}
+	if user.Role == "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Akun admin tidak dapat dihapus"})
+		return
+	}
+
+	hasActive := false
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var activeCount int64
+		if err := tx.Model(&Booking{}).
+			Where("user_id = ? AND status IN ?", user.ID, []string{"MENUNGGU_VERIFIKASI", "DISETUJUI"}).
+			Count(&activeCount).Error; err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			hasActive = true
+			return nil
+		}
+		if err := tx.Where("user_id = ?", user.ID).Delete(&Booking{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&User{}, user.ID).Error
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal menghapus pengguna"})
+		return
+	}
+	if hasActive {
+		c.JSON(http.StatusConflict, gin.H{"error": "Pengguna masih memiliki transaksi aktif (menunggu verifikasi / disetujui). Selesaikan atau tolak dulu."})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Pengguna berhasil dihapus"})
+}
+
 func listVehiclesHandler(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "6"))
@@ -1203,6 +1253,10 @@ func uploadPaymentHandler(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Tidak diizinkan mengunggah bukti untuk pesanan ini"})
 		return
 	}
+	if booking.Status != "MENUNGGU_BAYAR" {
+		c.JSON(http.StatusConflict, gin.H{"error": "Bukti pembayaran hanya dapat diunggah saat status MENUNGGU_BAYAR"})
+		return
+	}
 
 	fileHeader, err := c.FormFile("receipt")
 	if err != nil {
@@ -1249,10 +1303,45 @@ func uploadPaymentHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Bukti pembayaran diunggah", "data": booking})
 }
 
+func cancelBookingHandler(c *gin.Context) {
+	bookingID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ID pesanan tidak valid"})
+		return
+	}
+	var booking Booking
+	if err := db.Select("id", "user_id", "status").First(&booking, bookingID).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
+		return
+	}
+	if booking.UserID != c.GetUint("user_id") && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Tidak diizinkan membatalkan pesanan ini"})
+		return
+	}
+
+	res := db.Model(&Booking{}).
+		Where("id = ? AND status = ?", booking.ID, "MENUNGGU_BAYAR").
+		Update("status", "DIBATALKAN")
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membatalkan pesanan"})
+		return
+	}
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Hanya pesanan berstatus MENUNGGU_BAYAR yang dapat dibatalkan"})
+		return
+	}
+	db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).First(&booking, booking.ID)
+	c.JSON(http.StatusOK, gin.H{"message": "Pesanan berhasil dibatalkan", "data": booking})
+}
+
 func verifyBookingHandler(c *gin.Context) {
 	var booking Booking
 	if err := db.Preload("Vehicle", omitVehicleBinary).Preload("User", omitUserBinary).First(&booking, c.Param("id")).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
+		return
+	}
+	if booking.Status == "DIBATALKAN" {
+		c.JSON(http.StatusConflict, gin.H{"error": "Pesanan sudah dibatalkan oleh pengguna"})
 		return
 	}
 	var req struct {
@@ -1359,6 +1448,8 @@ func renderReceiptHandler(c *gin.Context) {
 		statusLabel, statusClass, watermark = "SELESAI / LUNAS", "badge-paid", "LUNAS"
 	case "DITOLAK":
 		statusLabel, statusClass, watermark = "DITOLAK", "badge-rejected", "DITOLAK"
+	case "DIBATALKAN":
+		statusLabel, statusClass, watermark = "DIBATALKAN", "badge-rejected", "DIBATALKAN"
 	}
 
 	data := ReceiptViewData{
