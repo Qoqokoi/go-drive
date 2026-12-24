@@ -203,3 +203,5 @@ Hasil build tersimpan di `go-drive-app/build/app/outputs/flutter-apk/app-release
 ## Pengembang
 
 **Muhammad Dafi Al Haq**
+**Naufal Aqila Falih**
+**Raja Jibran**
