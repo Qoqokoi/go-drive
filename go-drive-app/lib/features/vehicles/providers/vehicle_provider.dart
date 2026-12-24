@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import '../../../core/api/api_client.dart';
 import '../../../core/services/storage_service.dart';
@@ -8,6 +10,8 @@ import '../models/vehicle_model.dart';
 class VehicleProvider extends ChangeNotifier {
   final _dio = ApiClient().dio;
   final _weatherService = WeatherService();
+
+  static const int _maxImageBytes = 2 * 1024 * 1024;
 
   List<VehicleModel> _vehicles = [];
   WeatherInfo? _weather;
@@ -108,6 +112,96 @@ class VehicleProvider extends ChangeNotifier {
     }
   }
 
+  Future<String?> _validateImageFile(File imageFile) async {
+    final lower = imageFile.path.toLowerCase();
+    final validExt = lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp');
+    if (!validExt) {
+      return 'Format foto harus .jpg, .png, atau .webp';
+    }
+    final sizeBytes = await imageFile.length();
+    if (sizeBytes > _maxImageBytes) {
+      return 'Ukuran foto melebihi batas maksimal 2 MB';
+    }
+    return null;
+  }
+
+  Future<String?> uploadVehicleImage(int vehicleId, File imageFile) async {
+    final invalid = await _validateImageFile(imageFile);
+    if (invalid != null) return invalid;
+
+    try {
+      final formData = FormData.fromMap({
+        'image': await MultipartFile.fromFile(
+          imageFile.path,
+          filename: imageFile.path.split(Platform.pathSeparator).last,
+        ),
+      });
+      await _dio.post('/vehicles/$vehicleId/image', data: formData);
+      return null;
+    } catch (e) {
+      return ApiClient.parseError(e);
+    }
+  }
+
+  Future<({int? id, String? error})> saveVehicleWithResult({
+    int? id,
+    required String name,
+    required String category,
+    required String transmission,
+    required int seats,
+    required int pricePerDay,
+    required String imageUrl,
+    required String location,
+    bool isAvailable = true,
+    File? imageFile,
+  }) async {
+    if (imageFile != null) {
+      final invalid = await _validateImageFile(imageFile);
+      if (invalid != null) return (id: id, error: invalid);
+    }
+
+    int? savedId = id;
+    try {
+      final payload = <String, dynamic>{
+        'name': name.trim(),
+        'category': category,
+        'transmission': transmission,
+        'seats': seats,
+        'price_per_day': pricePerDay,
+        'location': location.trim(),
+        'is_available': isAvailable,
+        if (imageFile == null) 'image_url': imageUrl.trim(),
+      };
+
+      if (savedId == null) {
+        final res = await _dio.post('/vehicles', data: payload);
+        savedId = (res.data['data']?['id'] as num?)?.toInt();
+      } else {
+        await _dio.put('/vehicles/$savedId', data: payload);
+      }
+
+      if (imageFile != null && savedId != null) {
+        final uploadErr = await uploadVehicleImage(savedId, imageFile);
+        await fetchVehicles(refresh: true);
+        if (uploadErr != null) {
+          return (
+            id: savedId,
+            error: 'Data armada tersimpan, tetapi foto gagal diunggah: $uploadErr',
+          );
+        }
+        return (id: savedId, error: null);
+      }
+
+      await fetchVehicles(refresh: true);
+      return (id: savedId, error: null);
+    } catch (e) {
+      return (id: savedId, error: ApiClient.parseError(e));
+    }
+  }
+
   Future<String?> saveVehicle({
     int? id,
     required String name,
@@ -119,27 +213,18 @@ class VehicleProvider extends ChangeNotifier {
     required String location,
     bool isAvailable = true,
   }) async {
-    try {
-      final payload = {
-        'name': name.trim(),
-        'category': category,
-        'transmission': transmission,
-        'seats': seats,
-        'price_per_day': pricePerDay,
-        'image_url': imageUrl.trim(),
-        'location': location.trim(),
-        'is_available': isAvailable,
-      };
-      if (id == null) {
-        await _dio.post('/vehicles', data: payload);
-      } else {
-        await _dio.put('/vehicles/$id', data: payload);
-      }
-      await fetchVehicles(refresh: true);
-      return null;
-    } catch (e) {
-      return ApiClient.parseError(e);
-    }
+    final res = await saveVehicleWithResult(
+      id: id,
+      name: name,
+      category: category,
+      transmission: transmission,
+      seats: seats,
+      pricePerDay: pricePerDay,
+      imageUrl: imageUrl,
+      location: location,
+      isAvailable: isAvailable,
+    );
+    return res.error;
   }
 
   Future<String?> deleteVehicle(int id) async {
@@ -153,4 +238,3 @@ class VehicleProvider extends ChangeNotifier {
     }
   }
 }
-

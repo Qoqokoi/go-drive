@@ -43,6 +43,7 @@ dependencies:
   image_picker: ^1.2.4
   flutter_local_notifications: ^23.2.0
   intl: ^0.20.3
+  url_launcher: ^6.3.3
 
 dev_dependencies:
   flutter_test:

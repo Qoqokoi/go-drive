@@ -12,12 +12,23 @@ class BookingProvider extends ChangeNotifier {
   final _dio = ApiClient().dio;
 
   List<BookingModel> _bookings = [];
+  final Set<int> _busyBookingIds = {};
   bool _isLoading = false;
   String? _error;
 
   List<BookingModel> get bookings => _bookings;
   bool get isLoading => _isLoading;
   String? get error => _error;
+
+  bool isBookingBusy(int bookingId) => _busyBookingIds.contains(bookingId);
+
+  void clear() {
+    _bookings = [];
+    _busyBookingIds.clear();
+    _isLoading = false;
+    _error = null;
+    notifyListeners();
+  }
 
   Future<void> fetchBookings() async {
     _isLoading = true;
@@ -73,6 +84,10 @@ class BookingProvider extends ChangeNotifier {
   }
 
   Future<String?> uploadReceipt(int bookingId, File imageFile) async {
+    if (_busyBookingIds.contains(bookingId)) {
+      return 'Sedang memproses unggahan untuk pesanan ini.';
+    }
+
     final lower = imageFile.path.toLowerCase();
     if (!lower.endsWith('.jpg') &&
         !lower.endsWith('.jpeg') &&
@@ -84,6 +99,7 @@ class BookingProvider extends ChangeNotifier {
       return 'Ukuran gambar melebihi batas maksimal 2 MB';
     }
 
+    _busyBookingIds.add(bookingId);
     _isLoading = true;
     notifyListeners();
 
@@ -98,33 +114,82 @@ class BookingProvider extends ChangeNotifier {
       await fetchBookings();
 
       await NotificationService.show(
-        id: bookingId + 1000,
-        title: 'Bukti Pembayaran Terkirim',
+        id: bookingId,
+        title: 'Bukti Pembayaran Terkirim (#$bookingId)',
         body: 'Pesanan #$bookingId sedang menunggu verifikasi admin.',
       );
       return null;
     } catch (e) {
       return ApiClient.parseError(e);
     } finally {
+      _busyBookingIds.remove(bookingId);
       _isLoading = false;
       notifyListeners();
     }
   }
 
+  Future<String?> cancelBooking(int bookingId) async {
+    if (_busyBookingIds.contains(bookingId)) {
+      return 'Pesanan #$bookingId sedang diproses.';
+    }
+
+    _busyBookingIds.add(bookingId);
+    notifyListeners();
+
+    try {
+      await _dio.put('/bookings/$bookingId/cancel');
+      await fetchBookings();
+
+      await NotificationService.show(
+        id: bookingId,
+        title: 'Pesanan #$bookingId Dibatalkan',
+        body: 'Reservasi #$bookingId berhasil dibatalkan.',
+      );
+      return null;
+    } catch (e) {
+      return ApiClient.parseError(e);
+    } finally {
+      _busyBookingIds.remove(bookingId);
+      notifyListeners();
+    }
+  }
+
   Future<String?> verifyBooking(int bookingId, String status) async {
+    if (_busyBookingIds.contains(bookingId)) {
+      return 'Status pesanan #$bookingId sedang diperbarui.';
+    }
+
+    _busyBookingIds.add(bookingId);
+    notifyListeners();
+
     try {
       await _dio.put('/bookings/$bookingId/verify', data: {'status': status});
       await fetchBookings();
 
       await NotificationService.show(
-        id: bookingId + 2000,
+        id: bookingId,
         title: 'Status Pesanan #$bookingId Diperbarui',
         body: 'Status transaksi diubah menjadi $status.',
       );
       return null;
     } catch (e) {
       return ApiClient.parseError(e);
+    } finally {
+      _busyBookingIds.remove(bookingId);
+      notifyListeners();
+    }
+  }
+
+  Future<({String? url, String? error})> getReceiptUrl(int bookingId) async {
+    try {
+      final res = await _dio.post('/bookings/$bookingId/receipt-link');
+      final url = res.data['url'] as String?;
+      if (url == null || url.isEmpty) {
+        return (url: null, error: 'Server tidak mengembalikan tautan nota');
+      }
+      return (url: url, error: null);
+    } catch (e) {
+      return (url: null, error: ApiClient.parseError(e));
     }
   }
 }
-

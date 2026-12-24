@@ -4,6 +4,9 @@ class NotificationService {
   static final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
 
+  static String? _lastKey;
+  static DateTime? _lastShownAt;
+
   static Future<void> init() async {
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     const settings = InitializationSettings(android: androidInit);
@@ -20,6 +23,16 @@ class NotificationService {
     required String title,
     required String body,
   }) async {
+    final key = '$id|$title|$body';
+    final now = DateTime.now();
+    if (_lastKey == key &&
+        _lastShownAt != null &&
+        now.difference(_lastShownAt!) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastKey = key;
+    _lastShownAt = now;
+
     const androidDetails = AndroidNotificationDetails(
       'go_drive_channel',
       'Notifikasi Go-Drive',
@@ -34,5 +47,11 @@ class NotificationService {
       body: body,
       notificationDetails: details,
     );
+  }
+
+  static Future<void> cancelAll() async {
+    _lastKey = null;
+    _lastShownAt = null;
+    await _plugin.cancelAll();
   }
 }

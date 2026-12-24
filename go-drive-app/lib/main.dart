@@ -40,7 +40,7 @@ class GoDriveApp extends StatelessWidget {
         colorSchemeSeed: const Color(0xFF1565C0),
       ),
       home: Consumer<AuthProvider>(
-        builder: (_, auth, __) {
+        builder: (_, auth, _) {
           if (!auth.isInitialized) {
             return const Scaffold(
               body: Center(child: CircularProgressIndicator()),

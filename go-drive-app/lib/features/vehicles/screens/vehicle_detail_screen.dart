@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../../core/utils/validators.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../../bookings/providers/booking_provider.dart';
 import '../models/vehicle_model.dart';
 
@@ -80,6 +81,10 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final bookingProvider = context.watch<BookingProvider>();
+    final auth = context.watch<AuthProvider>();
+    final isApproved = auth.user?.isApproved ?? false;
+    final isRejected = auth.user?.isRejected ?? false;
+
     final df = DateFormat('dd/MM/yyyy');
     final days = _endDate.difference(_startDate).inDays;
     final total = AppValidators.calculateTotalPrice(
@@ -88,6 +93,15 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
       endDate: _endDate,
       withDriver: _withDriver,
     );
+
+    String ctaLabel = 'Pesan Sekarang';
+    if (!widget.vehicle.isAvailable) {
+      ctaLabel = 'Tidak Tersedia';
+    } else if (isRejected) {
+      ctaLabel = 'Akun Ditolak';
+    } else if (!isApproved) {
+      ctaLabel = 'Menunggu Verifikasi';
+    }
 
     return Scaffold(
       appBar: AppBar(title: Text(widget.vehicle.name)),
@@ -98,7 +112,7 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
             child: CachedNetworkImage(
               imageUrl: widget.vehicle.imageUrl,
               fit: BoxFit.cover,
-              errorWidget: (_, __, ___) =>
+              errorWidget: (_, _, _) =>
                   const Center(child: Icon(Icons.directions_car, size: 60)),
             ),
           ),
@@ -107,6 +121,57 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (!isApproved) ...[
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 14),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: isRejected ? Colors.red.shade50 : Colors.amber.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: isRejected
+                            ? Colors.red.shade200
+                            : Colors.amber.shade300,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              isRejected ? Icons.cancel : Icons.schedule,
+                              size: 18,
+                              color: isRejected
+                                  ? Colors.red.shade800
+                                  : Colors.amber.shade900,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                isRejected
+                                    ? 'Verifikasi akun ditolak. Perbarui KTP/SIM di menu Profil → Edit Profil.'
+                                    : 'Akun menunggu verifikasi admin sebelum dapat menyewa kendaraan.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: isRejected
+                                      ? Colors.red.shade900
+                                      : Colors.amber.shade900,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        TextButton.icon(
+                          onPressed: () => auth.refreshProfile(),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('Cek Status Verifikasi'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 Text(
                   widget.vehicle.name,
                   style: Theme.of(context)
@@ -195,7 +260,9 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
               ),
             ),
             FilledButton(
-              onPressed: (!widget.vehicle.isAvailable || bookingProvider.isLoading)
+              onPressed: (!widget.vehicle.isAvailable ||
+                      !isApproved ||
+                      bookingProvider.isLoading)
                   ? null
                   : _submitBooking,
               child: bookingProvider.isLoading
@@ -207,7 +274,7 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
                         color: Colors.white,
                       ),
                     )
-                  : Text(widget.vehicle.isAvailable ? 'Pesan Sekarang' : 'Tidak Tersedia'),
+                  : Text(ctaLabel),
             ),
           ],
         ),
@@ -215,4 +282,3 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
     );
   }
 }
-

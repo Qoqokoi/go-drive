@@ -75,6 +75,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     TextField(
                       controller: _searchCtrl,
                       textInputAction: TextInputAction.search,
+                      onChanged: (_) => setState(() {}),
                       onSubmitted: provider.setSearch,
                       decoration: InputDecoration(
                         hintText: 'Cari mobil (Avanza, Pajero, SUV)...',
@@ -84,6 +85,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                                 icon: const Icon(Icons.clear),
                                 onPressed: () {
                                   _searchCtrl.clear();
+                                  setState(() {});
                                   provider.setSearch('');
                                 },
                               )
@@ -113,12 +115,26 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     if (provider.fromCache)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          'Menampilkan data cache lokal (sedang offline).',
-                          style: TextStyle(
-                            color: Colors.orange.shade800,
-                            fontSize: 12,
-                          ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Menampilkan data cache lokal (sedang offline).',
+                                style: TextStyle(
+                                  color: Colors.orange.shade800,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () => provider.initCatalog(),
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text('Muat Ulang'),
+                            ),
+                          ],
                         ),
                       ),
                   ],
@@ -203,9 +219,9 @@ class _VehicleCard extends StatelessWidget {
               child: CachedNetworkImage(
                 imageUrl: vehicle.imageUrl,
                 fit: BoxFit.cover,
-                placeholder: (_, __) =>
+                placeholder: (_, _) =>
                     const Center(child: CircularProgressIndicator()),
-                errorWidget: (_, __, ___) => Container(
+                errorWidget: (_, _, _) => Container(
                   color: Colors.grey.shade200,
                   child: const Icon(Icons.directions_car, size: 48),
                 ),
@@ -263,4 +279,3 @@ class _VehicleCard extends StatelessWidget {
     );
   }
 }
-
